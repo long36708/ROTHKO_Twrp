@@ -838,7 +838,9 @@ jobs:
               ls -all "$product" || true
               exit 1
             fi
-            # 校验它确实是 v4 且含 recovery 片段, 避免把空壳当成品发布。
+            # 校验它确实是 v4 且 ramdisk 片段里有真实载荷, 避免把空壳当成品发布。
+            # 只检查"片段存在"是不够的: mkbootfs 打不开 vendor_ramdisk 目录时
+            # 会产出 4 字节的空 cpio 归档, 文件照样存在, header 也照样是 v4。
             unpack="$ORANGEFOX_TOP/system/tools/mkbootimg/unpack_bootimg.py"
             if [[ -f "$unpack" ]]; then
               python3 "$unpack" --boot_img "$built" --out "$GITHUB_WORKSPACE/vb-direct-check" \
@@ -848,11 +850,31 @@ jobs:
                 echo "::error::vendorbootimage 产物不是 vendor_boot v4"
                 exit 1
               fi
-              if ! ls "$GITHUB_WORKSPACE/vb-direct-check"/vendor_ramdisk* >/dev/null 2>&1; then
+              fragments=("$GITHUB_WORKSPACE/vb-direct-check"/vendor_ramdisk*)
+              if [[ ! -e "${fragments[0]}" ]]; then
                 echo "::error::vendorbootimage 产物不含任何 vendor ramdisk 片段"
                 exit 1
               fi
-              echo "校验通过: v4 且含 $(ls "$GITHUB_WORKSPACE/vb-direct-check"/vendor_ramdisk* | wc -l) 个 ramdisk 片段"
+              # 空 cpio (newc) 归档最小 4 字节; 真实 recovery ramdisk 是数 MiB 级。
+              # 阈值取 64 KiB: 远高于空包, 又远低于任何含 /system/bin/recovery 的包。
+              payload_bytes=0
+              for f in "${fragments[@]}"; do
+                sz=$(stat -c '%s' "$f")
+                echo "  $(basename "$f"): $sz bytes"
+                payload_bytes=$((payload_bytes + sz))
+              done
+              if [[ "$payload_bytes" -lt 65536 ]]; then
+                echo "::error::vendor ramdisk 片段合计仅 ${payload_bytes} 字节, 是空包 (recovery 未装入)"
+                echo "::error::通常意味着 mkbootfs 打不开 out/target/product/<DEVICE>/vendor_ramdisk 目录"
+                echo "::error::检查 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT 与 BOARD_RECOVERY_IMAGE_PREPARE"
+                exit 1
+              fi
+              # dtb 段为空同样致命: vendor_boot v4 的 DTB 供 LK 选板用。
+              if grep -q '^dtb size: 0$' "$GITHUB_WORKSPACE/vb-direct-check.txt"; then
+                echo "::error::vendor_boot 的 dtb 段为空 (dtb size: 0), LK 无法选板"
+                exit 1
+              fi
+              echo "校验通过: v4, ${#fragments[@]} 个片段合计 ${payload_bytes} 字节, dtb 非空"
             else
               echo "::warning::找不到 unpack_bootimg.py, 跳过产物结构校验"
             fi
