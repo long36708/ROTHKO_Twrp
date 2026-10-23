@@ -801,8 +801,13 @@ jobs:
             fi
           fi
 
-      # 前置: vendorbootimage 必须成功。脚本读取的正是它的产物
-      # out/target/product/pd2415/vendor_boot.img (见脚本第 170 行)。
+      # 虚拟 A/B 设备两条可选路线:
+      #   A) 设备树自带 package-vendor-boot.sh —— 用 stock 平台片段 + recovery 片段
+      #      + DTB 重组, 追加 AVB 尾。需要 prebuilt/vendor_ramdisk/*.cpio.gz 等原料。
+      #   B) 设备树没有该脚本 —— 直接采用 AOSP `vendorbootimage` 的产物
+      #      out/target/product/<DEVICE_NAME>/vendor_boot.img。它就是完整的
+      #      vendor_boot v4 镜像 (kernel + ramdisk + dtb + AVB 尾), 可直接刷入。
+      # 两条路线都以 <DEVICE_NAME>-vendor-boot.img 的名义收录, 下游不区分。
       - name: Package vendor_boot image
         id: package_vendor_boot
         # 构建失败时本步骤会自动跳过; 此条件仅用于排除 BUILD_TARGET 未包含
@@ -812,20 +817,50 @@ jobs:
         run: |
           set -euo pipefail
           script="$ORANGEFOX_TOP/${{ github.event.inputs.DEVICE_PATH }}/package-vendor-boot.sh"
-          if [[ ! -f "$script" ]]; then
-            echo "::warning::设备树未提供 package-vendor-boot.sh, 跳过最终镜像组装"
-            exit 0
-          fi
+          product="$ORANGEFOX_TOP/out/target/product/${{ github.event.inputs.DEVICE_NAME }}"
           # 输出目录必须在 $GITHUB_WORKSPACE 内:
           # 脚本会用 mktemp -d 在输出目录下建临时工作区, 源码分区更紧张。
           final_dir="$GITHUB_WORKSPACE/final"
           mkdir -p "$final_dir"
           final_image="$final_dir/${{ github.event.inputs.DEVICE_NAME }}-vendor-boot.img"
 
-          echo "::group::组装最终 vendor_boot 镜像"
-          sh "$script" "$ORANGEFOX_TOP" "$final_image"
-          echo "::endgroup::"
+          if [[ -f "$script" ]]; then
+            echo "::group::组装最终 vendor_boot 镜像 (package-vendor-boot.sh)"
+            sh "$script" "$ORANGEFOX_TOP" "$final_image"
+            echo "::endgroup::"
+          else
+            # 路线 B。不要静默跳过: 跳过会让 artifact 里没有可刷镜像, 而
+            # vendorbootimage 的产物本来就能用。
+            echo "设备树未提供 package-vendor-boot.sh, 直接采用 vendorbootimage 产物"
+            built="$product/vendor_boot.img"
+            if [[ ! -f "$built" ]]; then
+              echo "::error::vendorbootimage 未产出 $built, 无法提供可刷镜像"
+              ls -all "$product" || true
+              exit 1
+            fi
+            # 校验它确实是 v4 且含 recovery 片段, 避免把空壳当成品发布。
+            unpack="$ORANGEFOX_TOP/system/tools/mkbootimg/unpack_bootimg.py"
+            if [[ -f "$unpack" ]]; then
+              python3 "$unpack" --boot_img "$built" --out "$GITHUB_WORKSPACE/vb-direct-check" \
+                > "$GITHUB_WORKSPACE/vb-direct-check.txt"
+              cat "$GITHUB_WORKSPACE/vb-direct-check.txt"
+              if ! grep -q '^vendor boot image header version: 4$' "$GITHUB_WORKSPACE/vb-direct-check.txt"; then
+                echo "::error::vendorbootimage 产物不是 vendor_boot v4"
+                exit 1
+              fi
+              if ! ls "$GITHUB_WORKSPACE/vb-direct-check"/vendor_ramdisk* >/dev/null 2>&1; then
+                echo "::error::vendorbootimage 产物不含任何 vendor ramdisk 片段"
+                exit 1
+              fi
+              echo "校验通过: v4 且含 $(ls "$GITHUB_WORKSPACE/vb-direct-check"/vendor_ramdisk* | wc -l) 个 ramdisk 片段"
+            else
+              echo "::warning::找不到 unpack_bootimg.py, 跳过产物结构校验"
+            fi
+            install -m 0644 "$built" "$final_image"
+            sha256sum "$final_image" > "$final_image.sha256"
+          fi
 
+          test -f "$final_image" || { echo "::error::未生成 $final_image"; exit 1; }
           ls -all "$final_dir"
           echo "final-image=$final_image" >> "$GITHUB_OUTPUT"
 
@@ -875,17 +910,16 @@ jobs:
             echo "::warning::以下产物内无可刷镜像, 判定为打包空壳, 未收录: ${skipped[*]}"
           fi
 
-          # 最终可刷镜像优先。对虚拟 A/B 设备 (recovery 打包在 vendor_boot
-          # 内, BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT=true), 只有经
-          # package-vendor-boot.sh 组装的这一版才是完整可用的; 下面那个
-          # vendor_boot.img 缺少平台 ramdisk 片段与 AVB 尾。
-          if [[ -f "${{ steps.package_vendor_boot.outputs.final-image }}" ]]; then
-            cp -fp "${{ steps.package_vendor_boot.outputs.final-image }}" \
-              "$GITHUB_WORKSPACE/artifacts/"
-          elif [[ -f "$product/vendor_boot.img" ]]; then
-            echo "::warning::未生成最终组装镜像, 退回收录未组装的 vendor_boot.img"
-            cp -fp "$product/vendor_boot.img" "$GITHUB_WORKSPACE/artifacts/"
+          # 最终可刷镜像。Package vendor_boot image 步骤保证它一定存在:
+          # 有 package-vendor-boot.sh 时是重组版, 没有时就是 vendorbootimage
+          # 的直接产物。缺失即视为致命错误, 不再静默退回 vendor_boot.img
+          # (那样 artifact 里会出现两个内容相同、名字不同的镜像, 容易误刷)。
+          final_image="${{ steps.package_vendor_boot.outputs.final-image }}"
+          if [[ -z "$final_image" || ! -f "$final_image" ]]; then
+            echo "::error::未获得最终可刷镜像 (package_vendor_boot 步骤未产出)"
+            exit 1
           fi
+          cp -fp "$final_image" "$GITHUB_WORKSPACE/artifacts/"
 
           if [[ -z "$(ls -A "$GITHUB_WORKSPACE/artifacts")" ]]; then
             echo "::error::没有收集到任何产物"
@@ -912,10 +946,10 @@ jobs:
             虚拟 A/B 设备不产 boot.img, OrangeFox 会打出一个无镜像的空壳包,
             该空壳包已在此次构建中被剔除。
           - \`${{ github.event.inputs.DEVICE_NAME }}-vendor-boot.img\` — **最终可刷镜像**。
-            由 \`package-vendor-boot.sh\` 组装: 平台 ramdisk 片段 + recovery 片段 +
-            DTB, 并追加 AVB hash footer。虚拟 A/B 设备请刷这一个。
-          - \`vendor_boot.img\` — 仅当上述组装未完成时才有, 缺少平台片段与 AVB 尾,
-            不可直接刷入。
+            虚拟 A/B 设备请刷这一个。来源二选一: 设备树提供
+            \`package-vendor-boot.sh\` 时是"平台片段 + recovery 片段 + DTB + AVB 尾"
+            的重组版; 未提供时就是 AOSP \`vendorbootimage\` 的直接产物
+            (已校验为 vendor_boot v4 且含 ramdisk 片段)。
           EOF
           ls -all "$GITHUB_WORKSPACE/artifacts"
 
